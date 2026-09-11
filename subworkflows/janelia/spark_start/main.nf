@@ -184,7 +184,21 @@ process SPARK_WAITFORWORKER {
     container 'ghcr.io/janeliascicomp/spark:3.3.2-scala2.12-java17-ubuntu24.04'
     // retry on a timeout to prevent the case when the waiter is started
     // before the worker and the worker never gets its chance
-    errorStrategy { task.exitStatus == 2 ? 'retry' : 'terminate' }
+    //
+    // A worker beyond the floor is OPPORTUNISTIC: it joins if it arrives, and its
+    // waiter giving up must not take the run down with it. Before this, every
+    // waiter was individually fatal, so a step could run its module for an hour on
+    // the workers it had and then be killed by the stragglers that never placed -
+    // which is what happened to JM238_M3x10_minr_pcctest's phase_correlation on
+    // 2026-08-14: five workers never placed, their waiters polled the full
+    // max_wait_secs and exited 1, and the pipeline died an hour after the module
+    // had started.
+    //
+    // `ignore` MUST NOT be read on its own. It is safe ONLY because the floor is
+    // enforced collectively on the count that registered (see the spark_context
+    // wiring below); without that check this turns a loud failure into a silent
+    // success, which is strictly worse.
+    errorStrategy { task.exitStatus == 2 ? 'retry' : 'ignore' }
     maxRetries 20
 
     input:
@@ -327,7 +341,10 @@ workflow SPARK_START {
             meta_workers_with_data.worker,
             meta_workers_with_data.data,
         )
-        SPARK_STARTWORKER.out.groupTuple(by:[0,1,2], size: n_spark_workers)
+        // `remainder: true` so cleanup still runs when a worker never places: a bare
+        // `size:` discards the incomplete group, and the app.jar copies then stay
+        // behind. Masked until now only because full placement has been the norm.
+        SPARK_STARTWORKER.out.groupTuple(by:[0,1,2], size: n_spark_workers, remainder: true)
         | map {
             def (meta, spark, spark_work_dir, worker_ids) = it
             // worker_ids are not needed for cleanup process
@@ -335,15 +352,54 @@ workflow SPARK_START {
         }
         | SPARK_CLEANUP // when workers exit they should clean up after themselves
 
-        // wait for all workers to start
+        // The FLOOR: proceed once this many workers have registered. Anything
+        // beyond it is opportunistic (see SPARK_WAITFORWORKER's errorStrategy).
         def needed_workers = min_workers <= 0 || min_workers > n_spark_workers
                                 ? n_spark_workers
                                 : min_workers
-        spark_context = SPARK_WAITFORWORKER(meta_workers_with_data.worker)
-        | groupTuple(by: [0,1], size: needed_workers)
+
+        // Enforced on the COUNT, never per worker: which workers arrive is not
+        // knowable in advance, so a per-index rule ("workers 1..floor are
+        // required") would fail a run that got fifteen of sixteen because the one
+        // that never placed happened to be number 1.
+        //
+        // `remainder: true` is load-bearing. Without it an incomplete group is
+        // DISCARDED at channel completion, so a floor that is never met emits
+        // nothing at all - the module never runs and the workflow reports success
+        // having done nothing. Carrying the short group is what lets it become an
+        // explicit error instead of a silence.
+        def registered_workers = SPARK_WAITFORWORKER(meta_workers_with_data.worker)
+        | groupTuple(by: [0,1], size: needed_workers, remainder: true)
+
+        // Joined onto ch_meta, which holds exactly one item per run, so the case
+        // where NO worker registered - which leaves the group channel with no item
+        // for that key at all, remainder or not - is still seen and still fails.
+        // The first full group pairs immediately, so reaching the floor still
+        // starts the module promptly; later groups find no partner and are
+        // dropped, as they were before.
+        spark_context = ch_meta
+        | join(registered_workers, by: 0, remainder: true)
         | map {
-            def (meta, spark, spark_work_dir, worker_ids) = it
-            log.debug "Create distributed Spark context: ${meta}, ${spark}"
+            def meta = it[0]
+            def spark = it[2]
+            def worker_ids = it[4]
+            def placed = worker_ids instanceof List ? worker_ids.size()
+                       : worker_ids == null ? 0
+                       : 1
+            if (spark == null || placed < needed_workers) {
+                error """\
+                    |Spark cluster for ${meta.id ?: meta} did not reach its worker floor.
+                    |  asked for : ${n_spark_workers} workers
+                    |  floor     : ${needed_workers}
+                    |  registered: ${placed}
+                    |Workers beyond the floor are opportunistic and never fail a run; the floor
+                    |itself is a hard requirement, so this stops here rather than running the
+                    |step underprovisioned. A shortfall is either transient (the cluster is busy
+                    |and the ask would fit on an empty one) or structural (it would not fit even
+                    |empty) - prepipe's capacity guard computes that split and is the right place
+                    |to read it.""".stripMargin()
+            }
+            log.debug "Create distributed Spark context: ${meta}, ${spark} (${placed} of ${n_spark_workers} workers)"
             [ meta, spark ]
         }
     } else {
