@@ -93,6 +93,12 @@ process SPARK_STARTMANAGER {
 process SPARK_WAITFORMANAGER {
     label 'process_single'
     container 'ghcr.io/janeliascicomp/spark:3.3.2-scala2.12-java17-ubuntu24.04'
+    // NOTE: conf/bigstitcher.config GOVERNS this. A config directive overrides a
+    // process one, and a blanket `withName:"(.*)?BIGSTITCHER_SPARK.*:.*"` there
+    // set `errorStrategy = 'terminate'` for every process in this file -- so what
+    // is written here was dead from that selector's introduction until 2026-09-12,
+    // and the retry below never ran. The config now restates it per process;
+    // change it THERE, and keep the two in step.
     errorStrategy { task.exitStatus == 2
         ? 'retry' // retry on a timeout to prevent the case when the waiter is started before the master and master never gets its chance
         : 'terminate'
@@ -198,6 +204,10 @@ process SPARK_WAITFORWORKER {
     // enforced collectively on the count that registered (see the spark_context
     // wiring below); without that check this turns a loud failure into a silent
     // success, which is strictly worse.
+    //
+    // NOTE: conf/bigstitcher.config GOVERNS this, as for the manager above -- a
+    // config directive overrides a process one. Change it THERE and keep the two
+    // in step; what is written here alone has no effect.
     errorStrategy { task.exitStatus == 2 ? 'retry' : 'ignore' }
     maxRetries 20
 
