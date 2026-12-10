@@ -110,10 +110,17 @@ workflow BIGSTITCHER {
 
         // Enable Spark event logging when spark_event_log is true.
         // Event logs land in ${work_dir}/${sessionId}/spark/${meta.id}/events/
-        def spark_extra_config = [:]
+        // Spark 4.x turns the master's REST submission server on by default, and the Master refuses to start with
+        // it beside spark.authenticate.secret (Master.scala:138-143 at v4.1.2), which a caller may set per launch
+        // (prepipe does, through SPARK_DAEMON_JAVA_OPTS). Off is Spark 3.x's default, so this changes nothing there.
+        def spark_extra_config = ['spark.master.rest.enabled': 'false']
         if (params.spark_event_log) {
             spark_extra_config['spark.eventLog.enabled'] = 'true'
             // eventLog.dir is set per-task in PREPARE_SPARK_CONFIG using spark.work_dir
+            // Spark 4.x rolls and compresses event logs by default (eventlog_v2_*/events_*, zstd), which a reader of
+            // one plain app-* file per application cannot read. Both off are Spark 3.x's defaults.
+            spark_extra_config['spark.eventLog.rolling.enabled'] = 'false'
+            spark_extra_config['spark.eventLog.compress'] = 'false'
         }
 
         BIGSTITCHER_SPARK(
@@ -153,7 +160,8 @@ def get_module(module) {
     switch(module) {
         case 'affine-fusion':
             return [
-                module_class: 'net.preibisch.bigstitcher.spark.SparkAffineFusion',
+                // SparkAffineFusion before BigStitcher-Spark 0.1.0, SparkFusion from 0.1.0 on: the image decides
+                module_class: params.affine_fusion_class,
                 parallelizable: true
             ]
         case 'clear-interestpoints':

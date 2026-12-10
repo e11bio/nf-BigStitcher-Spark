@@ -258,6 +258,11 @@
                     "default": false,
                     "description": "Enable Spark event logging for task-level metrics (IO, GC, memory)"
                 },
+                "affine_fusion_class": {
+                    "type": "string",
+                    "default": "net.preibisch.bigstitcher.spark.SparkAffineFusion",
+                    "description": "Java class of the affine-fusion module: SparkAffineFusion before BigStitcher-Spark 0.1.0, SparkFusion from 0.1.0 on"
+                },
                 "input_data_files": {
                     "type": "string",
                     "description": "Additional data files that need to be available"
